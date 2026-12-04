@@ -214,6 +214,10 @@ impl Transport for DhcpTransport {
         transport::Waiting::Waits("a read of the socket waits for a client's message")
     }
 
+    fn listens_over(&self) -> transport::Carrier {
+        transport::Carrier::Udp
+    }
+
     /// One client message, from the socket its open bound and
     /// kept: what arrived between two receives waits in its buffer.
     /// Acceptance is at-most-once here: the answer is a Message's to send
@@ -276,6 +280,11 @@ mod tests {
         let built = DhcpTransport::open("0.0.0.0:67", Applies::Receive, &given).expect("built");
         assert_eq!(built.timeout, Some(Duration::from_secs(10)));
         assert_eq!(built.bind, "0.0.0.0:67");
+        assert_eq!(
+            built.listens_over(),
+            transport::Carrier::Udp,
+            "DHCP over UDP"
+        );
         let Err(refused) = DhcpTransport::open("0.0.0.0:67", Applies::Send, &given) else {
             panic!("timeout is a receive setting");
         };
