@@ -1,6 +1,6 @@
 # xmip-core-transport-dhcp
 
-DHCP transport: RFC 2131 over UDP — discover, request, release and inform arrive as Streams of their options, a Send Location offers, acknowledges or refuses a lease. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+DHCP transport: RFC 2131 over UDP — discover, request, release and inform arrive as Streams of their options, a Send Location offers, acknowledges or refuses a lease. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 The Stream is UTF-8 `name=value` lines, one option each; bytes that are not UTF-8, or a line that is not an option, are refused. An option value that is not text is written as `0x` hex.
 
@@ -8,9 +8,9 @@ A Send Location sends from one socket per address family, bound on its first sen
 
 A Receive Location keeps its socket, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16) (`transport::kept::Kept`): a datagram that arrives between two receives waits in its buffer for the next, where until 2026-09-27 each receive bound a socket of its own and a datagram sent between receives was lost.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls, and its query is decoded there. Until 2026-09-28 this technology split the query off itself, without percent-decoding it.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls, and its query is decoded there. Until 2026-09-28 this technology split the query off itself, without percent-decoding it.
 
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/IlleNilsson/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
+A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
 
 A Send Location's target is its whole address, `dhcp://host:port?xid=…&mac=…`, which a send reads the transaction it answers from (`Configured::own_target`); until 2026-11-25 it was the address without its scheme, and every send of a node was refused.
 
@@ -40,4 +40,4 @@ holds that the declaration builds nothing the transport capability does not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

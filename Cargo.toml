@@ -3,7 +3,7 @@ name = "xmip-core-transport-dhcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-dhcp"
+repository = "https://github.com/xmip-io/xmip-core-transport-dhcp"
 description = "DHCP transport: RFC 2131 over UDP — discover, request, release and inform arrive as Streams of their options, a Send Location offers, acknowledges or refuses a lease. A xmip-core-transport technology."
 publish.workspace = true
 
