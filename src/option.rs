@@ -58,16 +58,21 @@ pub(crate) fn render_option(code: u8, value: &[u8]) -> String {
         | OPTION_SERVER
             if value.len().is_multiple_of(4) && !value.is_empty() =>
         {
-            value
-                .chunks(4)
-                .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]).to_string())
-                .collect::<Vec<_>>()
-                .join(",")
+            let (addresses, _) = value.as_chunks::<4>();
+            let mut out = String::new();
+            for octets in addresses {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(&Ipv4Addr::from(*octets).to_string());
+            }
+            out
         }
-        OPTION_LEASE_TIME if value.len() == 4 => {
-            u32::from_be_bytes([value[0], value[1], value[2], value[3]]).to_string()
-        }
-        OPTION_HOSTNAME => match std::str::from_utf8(value) {
+        OPTION_LEASE_TIME => value.as_array::<4>().map_or_else(
+            || hex_text(value),
+            |seconds| u32::from_be_bytes(*seconds).to_string(),
+        ),
+        OPTION_HOSTNAME => match str::from_utf8(value) {
             Ok(text)
                 if !text.is_empty()
                     && !text.starts_with("0x")
@@ -75,21 +80,25 @@ pub(crate) fn render_option(code: u8, value: &[u8]) -> String {
             {
                 text.to_string()
             }
-            _ => format!("0x{}", hex::encode(value)),
+            _ => hex_text(value),
         },
         OPTION_CLIENT_ID | OPTION_PARAMETER_LIST => net::mac::notation(value),
-        _ => format!("0x{}", hex::encode(value)),
+        _ => hex_text(value),
     }
+}
+
+/// `value` as `0x` and its hex digits.
+fn hex_text(value: &[u8]) -> String {
+    format!("0x{}", hex::encode(value))
 }
 
 pub(crate) fn parse_option(code: u8, text: &str) -> Result<Vec<u8>> {
     let addresses = || -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for part in text.split(',') {
-            let address: Ipv4Addr = part
-                .trim()
-                .parse()
-                .map_err(|_| protocol_error(format!("not an address: {part:?}")))?;
+            let address: Ipv4Addr = part.trim().parse().map_err(|refused| {
+                protocol_error(format!("not an address: {part:?}: {refused}"))
+            })?;
             out.extend_from_slice(&address.octets());
         }
         Ok(out)
@@ -107,7 +116,7 @@ pub(crate) fn parse_option(code: u8, text: &str) -> Result<Vec<u8>> {
         | OPTION_SERVER => addresses()?,
         OPTION_LEASE_TIME => text
             .parse::<u32>()
-            .map_err(|_| protocol_error(format!("not seconds: {text:?}")))?
+            .map_err(|refused| protocol_error(format!("not seconds: {text:?}: {refused}")))?
             .to_be_bytes()
             .to_vec(),
         OPTION_HOSTNAME => text
@@ -115,7 +124,7 @@ pub(crate) fn parse_option(code: u8, text: &str) -> Result<Vec<u8>> {
             .and_then(|digits| hex::decode(digits).ok())
             .unwrap_or_else(|| text.as_bytes().to_vec()),
         OPTION_CLIENT_ID | OPTION_PARAMETER_LIST => net::mac::parse(text)
-            .map_err(|_| protocol_error(format!("not colon-separated hex: {text:?}")))?,
+            .map_err(|refused| protocol_error(format!("not colon-separated hex: {refused}")))?,
         _ => text
             .strip_prefix("0x")
             .and_then(|digits| hex::decode(digits).ok())

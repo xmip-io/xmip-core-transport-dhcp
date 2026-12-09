@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads DHCP a Party sent: a length or offset that does not fit is refused, never \
+                  a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as DHCP client messages. One message is one
 //! Stream: its options, one `name=value` line each, with the transaction,
@@ -59,7 +68,7 @@ pub use message::{BOOTREPLY, BOOTREQUEST, MAX_MESSAGE, Message, MessageType};
 #[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::{
     Acknowledgement, Arrived, Configured, Directions, Transport, kept::Kept, sender::Sender, socket,
@@ -75,7 +84,7 @@ pub const AT_MOST_ONCE: &str = "a DHCP client message is a datagram whose answer
                                 answered at all";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DhcpTransport {
     bind: String,
     timeout: Option<Duration>,
@@ -106,18 +115,17 @@ impl DhcpTransport {
         socket::bind_udp(&self.bind, self.timeout)
     }
 
-    /// Take one client message from an already-bound socket. A reply
-    /// arriving — another server's — is skipped.
+    /// Take one client message from an already-bound socket, within the
+    /// socket's own timeout. A reply arriving — another server's — is
+    /// skipped.
     ///
     /// # Errors
     /// Where nothing arrived in time, or what arrived is not DHCP.
-    pub fn receive_datagram(&self, socket: &UdpSocket) -> Result<Arrived> {
+    pub fn receive_datagram(socket: &UdpSocket) -> Result<Arrived> {
         let mut buffer = vec![0u8; MAX_MESSAGE * 2];
         loop {
-            let (read, peer) = socket
-                .recv_from(&mut buffer)
-                .map_err(|e| classify("receiving a datagram", &e))?;
-            let message = message::decode(&buffer[..read])?;
+            let (datagram, peer) = socket::receive_datagram(socket, &mut buffer)?;
+            let message = message::decode(datagram)?;
             if message.op == BOOTREQUEST {
                 return Ok(arrived(peer, &message));
             }
@@ -151,8 +159,9 @@ impl DhcpTransport {
         };
         let address_of = |key: &str| -> Result<Ipv4Addr> {
             value(key).map_or(Ok(Ipv4Addr::UNSPECIFIED), |text| {
-                text.parse()
-                    .map_err(|_| protocol_error(format!("&{key}= is not an address: {text}")))
+                text.parse().map_err(|refused| {
+                    protocol_error(format!("&{key}= is not an address: {text}: {refused}"))
+                })
             })
         };
         let mut reply = Message::new(BOOTREPLY, xid, &mac);
@@ -192,8 +201,8 @@ fn arrived(peer: SocketAddr, message: &Message) -> Arrived {
         message.option_lines(),
         Acknowledgement::at_most_once(AT_MOST_ONCE),
     )
-    .from_peer(peer)
-    .from_peer_mac(&message.mac())
+    .observing_peer(peer)
+    .observing_peer_mac(&message.mac())
 }
 
 #[cfg(feature = "default")]
@@ -224,7 +233,7 @@ impl Transport for DhcpTransport {
     /// ([`AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let socket = self.receiving.listener()?;
-        Ok(vec![self.receive_datagram(socket)?])
+        Ok(vec![Self::receive_datagram(socket)?])
     }
 
     fn sending(&self) -> transport::Sending {
@@ -269,6 +278,7 @@ impl Configured for DhcpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, patterned};
     use xcore::settings::{Applies, Given};
@@ -321,7 +331,7 @@ mod tests {
         assert_eq!(loopback.round(&long).expect("long").bytes, long);
         assert_eq!(loopback.round(b"").expect("empty").bytes, [] as [u8; 0]);
         assert_eq!(loopback.ceiling(), Some(MAX_STREAM));
-        assert!(loopback.refuses(opaque).is_none());
+        assert_matches!(loopback.refuses(opaque), None);
     }
 
     #[test]
@@ -382,7 +392,7 @@ mod tests {
         client
             .send_to(&message::encode(&discover).expect("encode"), &address)
             .expect("discover");
-        let arrived = far_end.receive_datagram(&socket).expect("receiving");
+        let arrived = DhcpTransport::receive_datagram(&socket).expect("receiving");
         let arrived = arrived.taken().expect("taken");
         assert!(
             arrived.origin_uri.ends_with(
@@ -399,7 +409,7 @@ mod tests {
         client
             .send_to(&message::encode(&bootp).expect("encode"), &address)
             .expect("bootp");
-        let plain = far_end.receive_datagram(&socket).expect("receiving");
+        let plain = DhcpTransport::receive_datagram(&socket).expect("receiving");
         let plain = plain.taken().expect("taken");
         assert!(
             plain
@@ -422,7 +432,8 @@ mod tests {
                     "dhcp://{address}?xid=0x3903f326&mac=aa:bb:cc:dd:ee:ff&type=offer\
                      &yiaddr=10.0.0.9&server=10.0.0.1"
                 ),
-                b"subnet-mask=255.255.255.0\nrouter=10.0.0.1\ndns=10.0.0.1,10.0.0.2\nlease-time=3600\n",
+                b"subnet-mask=255.255.255.0\nrouter=10.0.0.1\n\
+                  dns=10.0.0.1,10.0.0.2\nlease-time=3600\n",
             )
             .expect("offering");
         let mut buffer = [0u8; MAX_MESSAGE];
@@ -457,7 +468,7 @@ mod tests {
         let nak = message::decode(&buffer[..read]).expect("decode");
         assert_eq!(nak.message_type(), Some(MessageType::Nak));
         assert_eq!(nak.xid, 99);
-        assert!(nak.option(message::OPTION_SERVER).is_none());
+        assert_matches!(nak.option(message::OPTION_SERVER), None);
     }
 
     /// A Send Location as a node builds it, from its address, answers the
@@ -496,8 +507,7 @@ mod tests {
         let other = UdpSocket::bind("127.0.0.1:0").expect("sender");
         other.send_to(&[0; 100], &address).expect("junk");
         assert!(
-            !far_end
-                .receive_datagram(&socket)
+            !DhcpTransport::receive_datagram(&socket)
                 .expect_err("junk")
                 .retryable
         );
@@ -506,8 +516,7 @@ mod tests {
             .send_to(&message::encode(&reply).expect("encode"), &address)
             .expect("reply");
         assert!(
-            far_end
-                .receive_datagram(&socket)
+            DhcpTransport::receive_datagram(&socket)
                 .expect_err("skipped")
                 .retryable
         );
@@ -524,7 +533,7 @@ mod tests {
             assert!(!error.retryable, "{target}");
         }
         let bad_lines = node().send("dhcp://127.0.0.1:68?xid=1&mac=aa", b"router=nowhere");
-        assert!(bad_lines.is_err());
+        assert_matches!(bad_lines, Err(_));
         assert!(node().claims().is_none());
         assert_eq!(node().name(), "dhcp");
     }
