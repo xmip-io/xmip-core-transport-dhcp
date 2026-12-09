@@ -8,7 +8,7 @@
 //! makes a Receive Location on port 67 the earliest possible sight of one:
 //! a discover names the device, a request names the address it wants, a
 //! release says it has gone, an inform asks for configuration. A Send
-//! Location is how an Xmip Message answers — offers, acknowledges or
+//! Location is how a Xmip Message answers — offers, acknowledges or
 //! refuses a lease from whatever authoritative source it consulted: the
 //! asset register, the network team's allocation, a policy. The transport
 //! carries the conversation; Xmip's processing decides.
