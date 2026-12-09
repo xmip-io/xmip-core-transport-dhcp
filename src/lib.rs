@@ -271,12 +271,12 @@ mod tests {
     use super::*;
     use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, patterned};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn dhcp_declares_its_settings_and_reads_through_them() {
-        assert_eq!(DhcpTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [("timeout".to_string(), Given::Text("10s".to_string()))];
+        DhcpTransport::SETTINGS.assert_sound();
+        let given = [given("timeout", "10s")];
         let built = DhcpTransport::open("0.0.0.0:67", Applies::Receive, &given).expect("built");
         assert_eq!(built.timeout, Some(Duration::from_secs(10)));
         assert_eq!(built.bind, "0.0.0.0:67");
