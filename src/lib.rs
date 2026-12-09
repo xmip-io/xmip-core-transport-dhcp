@@ -137,7 +137,7 @@ impl DhcpTransport {
     /// # Errors
     /// A target that is not `dhcp://host:port?xid=…&mac=…`, or lines that
     /// are not options.
-    pub fn reply_for(target: &str, bytes: &[u8]) -> Result<(String, Message)> {
+    pub fn reply_for<'a>(target: &'a str, bytes: &[u8]) -> Result<(&'a str, Message)> {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
             return Err(protocol_error(format!(
                 "a dhcp target answers a transaction: dhcp://host:port?xid=…&mac=…, got {target}"
@@ -172,7 +172,7 @@ impl DhcpTransport {
         if !server.is_unspecified() {
             reply = reply.with(message::OPTION_SERVER, server.octets().to_vec());
         }
-        Ok((named.authority().to_string(), reply.with_lines(bytes)?))
+        Ok((named.authority(), reply.with_lines(bytes)?))
     }
 }
 
@@ -190,19 +190,19 @@ fn parse_xid(text: &str) -> Option<u32> {
 /// ([`AT_MOST_ONCE`]).
 #[cfg(feature = "default")]
 fn arrived(peer: SocketAddr, message: &Message) -> Arrived {
+    let mac = message.mac();
     Arrived::whole(
         format!(
-            "dhcp://{peer}?xid={:#010x}&type={}&mac={}&hostname={}",
+            "dhcp://{peer}?xid={:#010x}&type={}&mac={mac}&hostname={}",
             message.xid,
             message.message_type().map_or("bootp", MessageType::name),
-            message.mac(),
             message.hostname()
         ),
         message.option_lines(),
         Acknowledgement::at_most_once(AT_MOST_ONCE),
     )
     .observing_peer(peer)
-    .observing_peer_mac(&message.mac())
+    .observing_peer_mac(&mac)
 }
 
 #[cfg(feature = "default")]
@@ -243,7 +243,7 @@ impl Transport for DhcpTransport {
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         let (address, reply) = Self::reply_for(target, bytes)?;
-        self.sender.send_to(&message::encode(&reply)?, &address)
+        self.sender.send_to(&message::encode(&reply)?, address)
     }
 }
 

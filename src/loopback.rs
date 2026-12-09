@@ -11,6 +11,7 @@
 //! larger than the largest possible message less its fixed header and magic
 //! cookie is not a DHCP conversation, however many informs it were cut into.
 
+use std::borrow::Cow;
 use std::net::UdpSocket;
 
 use codec::hex;
@@ -90,12 +91,14 @@ impl Loopback for DhcpTransport {
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
         ceiling::within(payload.len(), MAX_STREAM, "the largest DHCP message holds")?;
         let (client, _) = socket::bind_udp("127.0.0.1:0", self.timeout)?;
-        let mut informs: Vec<String> = payload
-            .chunks(OPTION)
-            .map(|chunk| format!("message-type=inform\n{LINE}{}\n", hex::encode(chunk)))
-            .collect();
-        informs.push("message-type=inform\n".to_string());
-        for lines in informs {
+        let informs = payload.chunks(OPTION).map(|chunk| {
+            Cow::<str>::Owned(format!(
+                "message-type=inform\n{LINE}{}\n",
+                hex::encode(chunk)
+            ))
+        });
+        // Each written as it goes, then the one carrying no chunk.
+        for lines in informs.chain([Cow::Borrowed("message-type=inform\n")]) {
             client
                 .send_to(&inform(&lines)?, address)
                 .map_err(|e| classify("sending an inform", &e))?;

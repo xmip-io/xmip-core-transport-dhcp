@@ -6,6 +6,7 @@
 //! `option-N=0x…`. A message is padded to the 300 bytes the oldest relays
 //! insist on.
 
+use std::fmt::NumBuffer;
 use std::net::Ipv4Addr;
 
 use codec::CodecError;
@@ -13,7 +14,7 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, TransportError, protocol_error};
 
-use crate::option::{option_code, option_name, parse_option, render_option};
+use crate::option::{option_code, parse_option, write_option, write_option_name};
 
 /// The bytes the client hardware address field holds.
 pub const CHADDR: usize = 16;
@@ -83,9 +84,12 @@ impl MessageType {
     /// The type called `name`, or numbered `name`.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
+        // One buffer for every number's digits: only those name it, never
+        // `05` or `+5`.
+        let mut digits = NumBuffer::new();
         Self::ALL
             .into_iter()
-            .find(|t| t.name() == name || (*t as u8).to_string() == name)
+            .find(|t| t.name() == name || (*t as u8).format_into(&mut digits) == name)
     }
 
     /// The type numbered `code`.
@@ -201,9 +205,9 @@ impl Message {
     pub fn option_lines(&self) -> Vec<u8> {
         let mut out = String::new();
         for (code, value) in &self.options {
-            out.push_str(&option_name(*code));
+            write_option_name(&mut out, *code);
             out.push('=');
-            out.push_str(&render_option(*code, value));
+            write_option(&mut out, *code, value);
             out.push('\n');
         }
         out.into_bytes()
