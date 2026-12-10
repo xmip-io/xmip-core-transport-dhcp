@@ -11,6 +11,7 @@
 //! larger than the largest possible message less its fixed header and magic
 //! cookie is not a DHCP conversation, however many informs it were cut into.
 
+use std::borrow::Cow;
 use std::net::UdpSocket;
 
 use codec::hex;
@@ -54,10 +55,11 @@ impl Reading for DhcpTransport {
         let mut bytes = Vec::new();
         let mut origin = None;
         loop {
-            let arrived = self.receive_datagram(socket)?.taken()?;
+            let arrived = Self::receive_datagram(socket)?.taken()?;
             acknowledge(socket, &arrived.origin_uri)?;
-            let text = std::str::from_utf8(&arrived.bytes)
-                .map_err(|_| protocol_error("option lines that are not text"))?;
+            let text = str::from_utf8(&arrived.bytes).map_err(|refused| {
+                protocol_error(format!("option lines that are not text: {refused}"))
+            })?;
             let mut carried = false;
             for digits in text.lines().filter_map(|line| line.strip_prefix(LINE)) {
                 bytes.extend(hex::decode(digits)?);
@@ -89,12 +91,14 @@ impl Loopback for DhcpTransport {
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
         ceiling::within(payload.len(), MAX_STREAM, "the largest DHCP message holds")?;
         let (client, _) = socket::bind_udp("127.0.0.1:0", self.timeout)?;
-        let mut informs: Vec<String> = payload
-            .chunks(OPTION)
-            .map(|chunk| format!("message-type=inform\n{LINE}{}\n", hex::encode(chunk)))
-            .collect();
-        informs.push("message-type=inform\n".to_string());
-        for lines in informs {
+        let informs = payload.chunks(OPTION).map(|chunk| {
+            Cow::<str>::Owned(format!(
+                "message-type=inform\n{LINE}{}\n",
+                hex::encode(chunk)
+            ))
+        });
+        // Each written as it goes, then the one carrying no chunk.
+        for lines in informs.chain([Cow::Borrowed("message-type=inform\n")]) {
             client
                 .send_to(&inform(&lines)?, address)
                 .map_err(|e| classify("sending an inform", &e))?;
@@ -126,10 +130,7 @@ fn acknowledged(client: &UdpSocket) -> Result<()> {
     let (read, _) = client
         .recv_from(&mut buffer)
         .map_err(|e| classify("awaiting the acknowledgement", &e))?;
-    let reply = message::decode(&buffer[..read])?;
-    if reply.op == BOOTREPLY && reply.message_type() == Some(MessageType::Ack) {
-        Ok(())
-    } else {
-        Err(protocol_error("an answer that is not a DHCPACK"))
-    }
+    let reply = message::decode(buffer.get(..read).unwrap_or_default())?;
+    (reply.op == BOOTREPLY && reply.message_type() == Some(MessageType::Ack))
+        .ok_or_else(|| protocol_error("an answer that is not a DHCPACK"))
 }

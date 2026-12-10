@@ -6,15 +6,26 @@
 //! `option-N=0x…`. A message is padded to the 300 bytes the oldest relays
 //! insist on.
 
-use std::fmt::Write;
+use std::fmt::NumBuffer;
 use std::net::Ipv4Addr;
 
-use transport::error::{Result, protocol_error};
+use codec::CodecError;
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
+use transport::error::{Result, TransportError, protocol_error};
 
-use crate::option::{option_code, option_name, parse_option, render_option};
+use crate::option::{option_code, parse_option, write_option, write_option_name};
 
 /// The bytes the client hardware address field holds.
 pub const CHADDR: usize = 16;
+/// The bytes the server host name field holds, its NUL among them.
+const SNAME: usize = 64;
+/// The bytes the boot file name field holds, its NUL among them.
+const FILE: usize = 128;
+/// Where the cookie starts: after the fixed fields.
+const COOKIE: usize = 236;
+/// The fixed fields and the cookie, where the options start.
+const FIXED: usize = 240;
 
 /// The four bytes that say the options follow.
 pub const MAGIC: [u8; 4] = [99, 130, 83, 99];
@@ -73,9 +84,12 @@ impl MessageType {
     /// The type called `name`, or numbered `name`.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
+        // One buffer for every number's digits: only those name it, never
+        // `05` or `+5`.
+        let mut digits = NumBuffer::new();
         Self::ALL
             .into_iter()
-            .find(|t| t.name() == name || (*t as u8).to_string() == name)
+            .find(|t| t.name() == name || (*t as u8).format_into(&mut digits) == name)
     }
 
     /// The type numbered `code`.
@@ -123,8 +137,10 @@ impl Message {
     #[must_use]
     pub fn new(op: u8, xid: u32, mac: &[u8]) -> Self {
         let mut chaddr = [0u8; CHADDR];
+        for (slot, byte) in chaddr.iter_mut().zip(mac) {
+            *slot = *byte;
+        }
         let hlen = mac.len().min(CHADDR);
-        chaddr[..hlen].copy_from_slice(&mac[..hlen]);
         Self {
             op,
             htype: HTYPE_ETHERNET,
@@ -170,7 +186,11 @@ impl Message {
     /// `aa:bb:cc:dd:ee:ff`, the hardware address as far as `hlen` says.
     #[must_use]
     pub fn mac(&self) -> String {
-        net::mac::notation(&self.chaddr[..usize::from(self.hlen).min(CHADDR)])
+        net::mac::notation(
+            self.chaddr
+                .get(..usize::from(self.hlen))
+                .unwrap_or(&self.chaddr),
+        )
     }
 
     /// Option 12 as text.
@@ -185,12 +205,10 @@ impl Message {
     pub fn option_lines(&self) -> Vec<u8> {
         let mut out = String::new();
         for (code, value) in &self.options {
-            let _ = writeln!(
-                out,
-                "{}={}",
-                option_name(*code),
-                render_option(*code, value)
-            );
+            write_option_name(&mut out, *code);
+            out.push('=');
+            write_option(&mut out, *code, value);
+            out.push('\n');
         }
         out.into_bytes()
     }
@@ -201,7 +219,8 @@ impl Message {
     /// A line without `=`, a name that is neither known nor `option-N`,
     /// or a value not shaped for its option.
     pub fn with_lines(mut self, bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|_| protocol_error("options not UTF-8"))?;
+        let text = str::from_utf8(bytes)
+            .map_err(|refused| protocol_error(format!("options not UTF-8: {refused}")))?;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let (name, value) = line
                 .split_once('=')
@@ -220,30 +239,28 @@ impl Message {
 /// An option value over 255 bytes, or a message over [`MAX_MESSAGE`].
 pub fn encode(message: &Message) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(MIN_MESSAGE);
-    out.extend_from_slice(&[message.op, message.htype, message.hlen, message.hops]);
-    out.extend_from_slice(&message.xid.to_be_bytes());
-    out.extend_from_slice(&message.secs.to_be_bytes());
-    out.extend_from_slice(&message.flags.to_be_bytes());
+    out.bytes(&[message.op, message.htype, message.hlen, message.hops])
+        .u32_be(message.xid)
+        .u16_be(message.secs)
+        .u16_be(message.flags);
     for address in [
         message.ciaddr,
         message.yiaddr,
         message.siaddr,
         message.giaddr,
     ] {
-        out.extend_from_slice(&address.octets());
+        out.bytes(&address.octets());
     }
-    out.extend_from_slice(&message.chaddr);
-    fixed_text(&mut out, &message.sname, 64);
-    fixed_text(&mut out, &message.file, 128);
-    out.extend_from_slice(&MAGIC);
+    out.bytes(&message.chaddr);
+    fixed_text::<SNAME>(&mut out, &message.sname);
+    fixed_text::<FILE>(&mut out, &message.file);
+    out.bytes(&MAGIC);
     for (code, value) in &message.options {
         let length = u8::try_from(value.len())
-            .map_err(|_| protocol_error(format!("option {code} over 255 bytes")))?;
-        out.push(*code);
-        out.push(length);
-        out.extend_from_slice(value);
+            .map_err(|over| protocol_error(format!("option {code} over 255 bytes: {over}")))?;
+        out.byte(*code).byte(length).bytes(value);
     }
-    out.push(OPTION_END);
+    out.byte(OPTION_END);
     if out.len() > MAX_MESSAGE {
         return Err(protocol_error("a message over what a client must take"));
     }
@@ -251,75 +268,83 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn fixed_text(out: &mut Vec<u8>, text: &str, width: usize) {
-    let bytes = text.as_bytes();
-    let take = bytes.len().min(width - 1);
-    out.extend_from_slice(&bytes[..take]);
-    out.resize(out.len() + width - take, 0);
+/// `text` in a field `W` bytes wide: cut to leave room for its NUL, the
+/// rest zero.
+fn fixed_text<const W: usize>(out: &mut Vec<u8>, text: &str) {
+    let mut field = [0u8; W];
+    for (slot, byte) in field
+        .iter_mut()
+        .zip(text.as_bytes())
+        .take(W.saturating_sub(1))
+    {
+        *slot = *byte;
+    }
+    out.bytes(&field);
 }
 
-/// One datagram.
+/// A NUL-ended text field as text, read lossily.
+fn text(field: &[u8]) -> String {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(field.get(..end).unwrap_or(field)).into_owned()
+}
+
+/// One datagram, read off the estate's one byte cursor (`codec::cursor`).
 ///
 /// # Errors
 /// Shorter than the fixed fields and the cookie, a cookie that is not the
 /// magic, or an option running past the end.
 pub fn decode(bytes: &[u8]) -> Result<Message> {
-    if bytes.len() < 240 {
+    if bytes.len() < FIXED {
         return Err(protocol_error("a message shorter than its fixed fields"));
     }
-    if bytes[236..240] != MAGIC {
+    if bytes.get(COOKIE..FIXED) != Some(MAGIC.as_slice()) {
         return Err(protocol_error("a cookie that is not DHCP's"));
     }
-    let address = |at: usize| Ipv4Addr::new(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
-    let text = |range: std::ops::Range<usize>| {
-        let field = &bytes[range];
-        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-        String::from_utf8_lossy(&field[..end]).into_owned()
+    let mut cursor = Cursor::new(bytes);
+    let mut message = Message {
+        op: cursor.byte()?,
+        htype: cursor.byte()?,
+        hlen: cursor.byte()?,
+        hops: cursor.byte()?,
+        xid: cursor.u32_be()?,
+        secs: cursor.u16_be()?,
+        flags: cursor.u16_be()?,
+        ciaddr: Ipv4Addr::from(cursor.u32_be()?),
+        yiaddr: Ipv4Addr::from(cursor.u32_be()?),
+        siaddr: Ipv4Addr::from(cursor.u32_be()?),
+        giaddr: Ipv4Addr::from(cursor.u32_be()?),
+        // The sixteen bytes of chaddr, read whole as one big-endian number.
+        chaddr: cursor.u128_be()?.to_be_bytes(),
+        sname: text(cursor.take(SNAME)?),
+        file: text(cursor.take(FILE)?),
+        options: Vec::new(),
     };
-    let mut chaddr = [0u8; 16];
-    chaddr.copy_from_slice(&bytes[28..44]);
-    let mut options = Vec::new();
-    let mut at = 240;
-    while at < bytes.len() {
-        let code = bytes[at];
+    cursor.skip(MAGIC.len())?;
+    while !cursor.is_empty() {
+        let code = cursor.byte()?;
         if code == OPTION_END {
             break;
         }
         if code == 0 {
-            at += 1;
             continue;
         }
-        let length = usize::from(*bytes.get(at + 1).ok_or_else(past_end)?);
-        let value = bytes.get(at + 2..at + 2 + length).ok_or_else(past_end)?;
-        options.push((code, value.to_vec()));
-        at += 2 + length;
+        let length = cursor.byte().map_err(|cause| past_end(&cause))?;
+        let value = cursor
+            .take(usize::from(length))
+            .map_err(|cause| past_end(&cause))?;
+        message.options.push((code, value.to_vec()));
     }
-    Ok(Message {
-        op: bytes[0],
-        htype: bytes[1],
-        hlen: bytes[2],
-        hops: bytes[3],
-        xid: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        secs: u16::from_be_bytes([bytes[8], bytes[9]]),
-        flags: u16::from_be_bytes([bytes[10], bytes[11]]),
-        ciaddr: address(12),
-        yiaddr: address(16),
-        siaddr: address(20),
-        giaddr: address(24),
-        chaddr,
-        sname: text(44..108),
-        file: text(108..236),
-        options,
-    })
+    Ok(message)
 }
 
-fn past_end() -> transport::TransportError {
-    protocol_error("an option running past the end")
+fn past_end(cause: &CodecError) -> TransportError {
+    protocol_error(format!("an option running past the end: {cause}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     const MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
 
@@ -375,27 +400,29 @@ mod tests {
 
     #[test]
     fn what_is_not_dhcp_is_refused() {
-        assert!(decode(&[0; 239]).is_err(), "short");
-        assert!(decode(&[0; 300]).is_err(), "no cookie");
+        assert_matches!(decode(&[0; 239]), Err(_), "short");
+        assert_matches!(decode(&[0; 300]), Err(_), "no cookie");
         let mut cut =
             encode(&Message::new(BOOTREQUEST, 1, &MAC).with(12, b"host".to_vec())).expect("encode");
         cut.truncate(243);
-        assert!(decode(&cut).is_err(), "option past the end");
+        assert_matches!(decode(&cut), Err(_), "option past the end");
         let base = Message::new(BOOTREQUEST, 1, &MAC);
-        assert!(base.clone().with_lines(b"no equals").is_err());
-        assert!(base.clone().with_lines(b"color=blue").is_err());
-        assert!(base.clone().with_lines(b"router=nowhere").is_err());
-        assert!(base.clone().with_lines(b"lease-time=soon").is_err());
-        assert!(base.clone().with_lines(b"message-type=hello").is_err());
-        assert!(base.clone().with_lines(b"option-60=plain").is_err());
-        assert!(base.clone().with_lines(b"client-id=zz").is_err());
-        assert!(base.clone().with_lines(&[0xff]).is_err());
-        assert!(
-            encode(&base.clone().with(60, vec![0; 256])).is_err(),
+        assert_matches!(base.clone().with_lines(b"no equals"), Err(_));
+        assert_matches!(base.clone().with_lines(b"color=blue"), Err(_));
+        assert_matches!(base.clone().with_lines(b"router=nowhere"), Err(_));
+        assert_matches!(base.clone().with_lines(b"lease-time=soon"), Err(_));
+        assert_matches!(base.clone().with_lines(b"message-type=hello"), Err(_));
+        assert_matches!(base.clone().with_lines(b"option-60=plain"), Err(_));
+        assert_matches!(base.clone().with_lines(b"client-id=zz"), Err(_));
+        assert_matches!(base.clone().with_lines(&[0xff]), Err(_));
+        assert_matches!(
+            encode(&base.clone().with(60, vec![0; 256])),
+            Err(_),
             "over 255"
         );
-        assert!(
-            encode(&base.with(60, vec![0; 255]).with(61, vec![0; 255])).is_err(),
+        assert_matches!(
+            encode(&base.with(60, vec![0; 255]).with(61, vec![0; 255])),
+            Err(_),
             "over 576"
         );
     }
