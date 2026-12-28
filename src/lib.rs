@@ -240,6 +240,10 @@ impl Transport for DhcpTransport {
         transport::Sending::Gathered("one DHCP datagram carries the whole reply")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one DHCP datagram carries the whole message")
+    }
+
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         let (address, reply) = Self::reply_for(target, bytes)?;
